@@ -96,8 +96,8 @@ try:
 
     # Renaming changes the name in lists and the one in the window of the chat.
     builtins.input = lambda _: "New name"
-    cwork.rename("named")
-    lines = [json.loads(x) for x in (home / ".claude" / PROJECT / "named.jsonl").read_text().splitlines()]
+    cwork.rename("base")
+    lines = [json.loads(x) for x in (home / ".claude" / PROJECT / "base.jsonl").read_text().splitlines()]
     assert lines[-2]["customTitle"] == lines[-1]["agentName"] == "[claude] New name", lines[-2:]
 
     assert install("--names", "a b", "c").returncode == 1
