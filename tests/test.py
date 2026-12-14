@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Installs into a throwaway home folder and checks the list rules there. Run: python3 tests/test.py"""
-import importlib.machinery, importlib.util, json, os, pathlib, shutil, subprocess, tempfile
+import builtins, importlib.machinery, importlib.util, json, os, pathlib, shutil, subprocess, tempfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 home = pathlib.Path(tempfile.mkdtemp())
@@ -85,6 +85,20 @@ try:
     assert shown == {"own", "both", "copy", "tail", "split", "split2", "base", "fork"}, shown
     said = [text for _, who, text in cwork.messages("tail") if who == "You"]
     assert said == ["message 1", "message 2", "message 3", "message 4"], said
+
+    # Claude Code names a copy after its first message; it should get the name of the original.
+    branch = [{"type": "custom-title", "customTitle": "message 1 (Branch)"}]
+    chat("named", "A", talk("named", 1) + [{"type": "custom-title", "customTitle": "[claude] My chat"}])
+    chat("switched", "B", copied(talk("named", 1), "named") + branch)
+    chat("branched", "A", copied(talk("named", 1), "named") + branch)
+    assert cwork.name_for("switched") == "[claude1] My chat"
+    assert cwork.name_for("branched") == "" and cwork.name_for("named") == ""
+
+    # Renaming changes the name in lists and the one in the window of the chat.
+    builtins.input = lambda _: "New name"
+    cwork.rename("named")
+    lines = [json.loads(x) for x in (home / ".claude" / PROJECT / "named.jsonl").read_text().splitlines()]
+    assert lines[-2]["customTitle"] == lines[-1]["agentName"] == "[claude] New name", lines[-2:]
 
     assert install("--names", "a b", "c").returncode == 1
     assert install("--names", "personal", "work").returncode == 0

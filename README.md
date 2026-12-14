@@ -60,7 +60,7 @@ Type to search titles and everything you wrote in the chats. Days work too: `/cw
 
 ![Continuing a chat in the other account](docs/switch.gif)
 
-Claude Code makes a copy for the other account, with the whole history. It asks you first, because the other account gets to see the chat. The list then shows only the copy, and the old chat closes when you come back to it. If you go on in both, both are shown.
+Claude Code makes a copy for the other account, with the whole history. It asks you first, because the other account gets to see the chat. The copy keeps the chat's name. The list then shows only the copy, and the old chat closes when you come back to it. If you go on in both, both are shown.
 
 ### Fork: Ctrl+F
 

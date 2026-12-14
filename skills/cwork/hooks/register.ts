@@ -17,6 +17,20 @@ export const register: Register = on => {
       description: 'Continue this chat in the other account',
     })
 
+    // A copy for the other account gets the name of the chat it was made from. No event tells
+    // when Claude Code has made the copy, but the id of the session changes then.
+    if (e.isInteractive) {
+      let seen = ''
+      $.clock.every(2000, async () => {
+        const id = await $.session.id()
+        if (id === seen) return
+        seen = id
+        const { stdout } = await $.process.run(run('--name-for', id))
+        const name = stdout.trim()
+        if (name) await $.command.run({ command: 'rename', args: name })
+      })
+    }
+
     return next(e)
   })
 

@@ -354,8 +354,9 @@ def rename(sid):
             h.seek(-1, os.SEEK_END)
             if h.read(1) != b"\n":
                 h.write(b"\n")
-        h.write((json.dumps({"type": "custom-title", "customTitle": name, "sessionId": sid},
-                            ensure_ascii=False, separators=(",", ":")) + "\n").encode())
+        # The first one is for lists, the second one is what the window of the chat shows.
+        for o in ({"type": "custom-title", "customTitle": name}, {"type": "agent-name", "agentName": name}):
+            h.write((json.dumps({**o, "sessionId": sid}, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
     side = path[:-6] + "/custom-title.json"
     if os.path.exists(side):
@@ -364,6 +365,23 @@ def rename(sid):
         o.update(customTitle=name, by="user", at=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"))
         with open(side, "w") as h:
             json.dump(o, h, ensure_ascii=False, separators=(",", ":"))
+
+
+def name_for(sid):
+    """The name a copy for the other account should have, or ''. Claude Code names it after the first message."""
+    def find(i):
+        return next(iter(glob.glob(f"{ROOT}/projects/*/{glob.escape(i)}.jsonl")), None)
+
+    path = find(sid)
+    info = read(path) if path else None
+    if not info or not re.search(r" \(Branch( \d+)?\)$", info["title"]):
+        return ""  # it has a name of its own by now
+    source = find(list(info["copied"])[-1]) if info["copied"] else None
+    first = read(source) if source else None
+    if not first or first["owner"] == info["owner"]:  # made with /branch
+        return ""
+    acc = account(info)[0]
+    return f"[{NAMES[acc]}] {account(first)[1]}"
 
 
 def other(acc):
@@ -447,6 +465,8 @@ def main(args):
         return print(__doc__.strip())
     if args[:1] == ["--preview"]:
         return preview(args[1])
+    if args[:1] == ["--name-for"]:
+        return print(name_for(args[1]))
     if args[:1] == ["--show"]:
         return show(args[1])
     if args[:1] == ["--picked"]:
