@@ -262,6 +262,23 @@ def show(sid):
                    input="\n".join(out) or "Nothing was typed in this chat.", text=True)
 
 
+def account_now():
+    return "claude1" if os.environ.get("CLAUDE_CONFIG_DIR", "").rstrip("/").endswith(".claude1") else "claude"
+
+
+def status_bar():
+    """The status line of Claude Code, as a header line: what is left of both accounts' limits. '' if it fails."""
+    try:
+        r = subprocess.run([ROOT + "/statusline/statusline.sh", account_now()], input="{}", text=True, timeout=5,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           env={**os.environ, "COLUMNS": str(shutil.get_terminal_size().columns)})
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    # The first box is the model and context of one chat; the list has that per chat.
+    accounts = r.stdout.partition("▌" + END)[2]
+    return accounts + "\n" if accounts else ""
+
+
 def pick(query, keys, current=""):
     live, rows, choice = live_sessions(), [], {}
     wide = max(map(len, NAMES.values()))
@@ -283,7 +300,7 @@ def pick(query, keys, current=""):
         choice[sid] = {"id": sid, "dir": i["dir"], "account": acc, "title": title, "name": account(i)[1], "open": sid in live}
     r = subprocess.run(
         ["fzf", "--ansi", "--exact", "--no-sort", "--cycle", "--no-hscroll", "--layout=reverse", "--height=100%",
-         "--delimiter=\t", "--with-nth=2", "--query=" + query, "--header=" + keys, "--multi", "--marker=■ ",
+         "--delimiter=\t", "--with-nth=2", "--query=" + query, "--header=" + status_bar() + keys, "--multi", "--marker=■ ",
          "--bind=ctrl-a:select-all,ctrl-d:deselect-all",
          # Opening takes the row under the pointer; only deleting takes the marked ones.
          "--bind=enter:deselect-all+print(open)+accept,ctrl-o:deselect-all+print(other)+accept,ctrl-x:print(delete)+accept,ctrl-r:deselect-all+print(rename)+accept,ctrl-f:deselect-all+print(fork)+accept",
@@ -385,7 +402,7 @@ def inside_claude(args):
     is only the older part of a copy, it closes too ("leave"), so that nobody goes on in it by mistake.
     """
     current, rest = args[0], args[1:]
-    now = "claude1" if os.environ.get("CLAUDE_CONFIG_DIR", "").rstrip("/").endswith(".claude1") else "claude"
+    now = account_now()
 
     def answer(text, leave=False):
         with open(PICK, "w") as h:

@@ -9,7 +9,7 @@ import datetime, json, os, pathlib, re, shlex, shutil, subprocess, tempfile, tim
 from PIL import Image, ImageDraw, ImageFont
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-COLS, ROWS, W, H, SIZE = 118, 27, 9, 19, 15
+COLS, ROWS, W, H, SIZE = 118, 28, 9, 19, 15
 BACK, TEXT = (30, 32, 48), (205, 211, 235)
 BASIC = [(73, 77, 100), (237, 135, 150), (166, 218, 149), (238, 212, 159), (138, 173, 244), (198, 160, 246), (139, 213, 202), (184, 192, 224)]
 
@@ -141,6 +141,15 @@ def setup(home):
         project.mkdir(parents=True, exist_ok=True)
         (project / f"{uuid.uuid4()}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
 
+    usage = home / ".cache/claude-usage"
+    usage.mkdir(parents=True)
+    (usage / "last-try").touch()
+    local = datetime.datetime.now(datetime.timezone.utc)
+    for label, five, week, hours in (("claude", 12, 36, 4.3), ("claude1", 64, 83, 1.6)):
+        reset = (local + datetime.timedelta(hours=hours)).strftime("%b %-d, %-I:%M%p").replace("AM", "am").replace("PM", "pm")
+        (usage / label).write_text(f"Current session: {five}% used · resets {reset} (Etc/UTC)\n"
+                                   f"Current week (all models): {week}% used · resets {(local + datetime.timedelta(days=3)).strftime('%b %-d')}, 7am (Etc/UTC)\n")
+
 
 def tmux(*args):
     return subprocess.run(["tmux", "-L", "two-hats-demo", "-f", "/dev/null", *args], capture_output=True, text=True).stdout
@@ -149,7 +158,7 @@ def tmux(*args):
 def record(name, steps):
     """steps: (keys, caption, seconds to show). Text in keys is typed one letter at a time."""
     home = pathlib.Path(tempfile.mkdtemp(prefix="demo-"))
-    os.environ.update(HOME=str(home), DEMO_NOW=NOW.isoformat(timespec="milliseconds").replace("+00:00", "Z"), PS1="$ ",
+    os.environ.update(HOME=str(home), DEMO_NOW=NOW.isoformat(timespec="milliseconds").replace("+00:00", "Z"), PS1="$ ", TZ="UTC",
                       PATH=f"{REPO}/demo:{home}/.local/bin:{PATH}", LESSHISTFILE="-")
     os.environ.pop("CLAUDE_CONFIG_DIR", None)
     frames, times = [], []
@@ -194,14 +203,6 @@ def statusline():
     os.environ.update(HOME=str(home), PATH=f"{REPO}/demo:{PATH}", COLUMNS="150")
     try:
         setup(home)
-        usage = home / ".cache/claude-usage"
-        usage.mkdir(parents=True)
-        (usage / "last-try").touch()
-        local = datetime.datetime.now(datetime.timezone.utc)
-        for label, five, week, hours in (("claude", 12, 36, 4.3), ("claude1", 64, 83, 1.6)):
-            reset = (local + datetime.timedelta(hours=hours)).strftime("%b %-d, %-I:%M%p").replace("AM", "am").replace("PM", "pm")
-            (usage / label).write_text(f"Current session: {five}% used · resets {reset} (Etc/UTC)\n"
-                                       f"Current week (all models): {week}% used · resets {(local + datetime.timedelta(days=3)).strftime('%b %-d')}, 7am (Etc/UTC)\n")
         info = {"model": {"display_name": "Opus"}, "context_window": {"remaining_percentage": 82, "context_window_size": 1_000_000,
                 "current_usage": {"input_tokens": 182_000}}}
         out = subprocess.run([home / ".claude/statusline/statusline.sh", "claude1"], input=json.dumps(info), capture_output=True, text=True,

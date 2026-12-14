@@ -42,7 +42,7 @@ Everything works inside Claude Code, also while Claude is busy. `cwork` and `cde
 
 ### Find a chat: `/cwork`
 
-Type to search titles and everything you wrote in the chats. Days work too: `/cwork yesterday kafka`. Press Enter to continue a chat. Inside Claude Code it opens on top of the one you are in, and leaving it brings you back.
+Type to search titles and everything you wrote in the chats. Days work too: `/cwork yesterday kafka`. The top line shows what is left of both accounts' limits, so you can see which one has room before you continue. Press Enter to continue a chat. Inside Claude Code it opens on top of the one you are in, and leaving it brings you back.
 
 | Key | What it does |
 |---|---|
