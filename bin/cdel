@@ -1,0 +1,173 @@
+#!/usr/bin/python3 -I
+"""Delete Claude Code sessions (shared by both accounts). Deleted ones go to a trash folder.
+
+  cdel             pick sessions from a list (Tab marks one, Ctrl+A marks all shown, Enter deletes)
+  cdel TEXT        same list, already filtered by TEXT
+  cdel --restore   pick deleted sessions to bring back
+"""
+import datetime, glob, json, os, re, shutil, subprocess, sys
+
+ROOT = os.path.expanduser("~/.claude")
+TRASH = os.path.join(ROOT, "session-trash")
+LAST = os.path.expanduser("~/.cache/cdel-last")  # what the last run did, for /cdel in Claude Code
+report = []
+
+
+def say(text):
+    print(text)
+    report.append(text)
+
+
+def live_sessions():
+    ids = set()
+    for f in glob.glob(ROOT + "/sessions/*.json") + glob.glob(ROOT + "1/sessions/*.json"):
+        try:
+            with open(f) as h:
+                o = json.load(h)
+            os.kill(o["pid"], 0)
+            ids.add(o["sessionId"])
+        except PermissionError:
+            ids.add(o["sessionId"])
+        except (OSError, ValueError, KeyError):
+            pass
+    return ids
+
+
+def title(path):
+    with open(path, "rb") as h:
+        head = h.read(200_000)
+        h.seek(max(0, os.path.getsize(path) - 400_000))
+        tail = h.read()
+    found = {}
+    for raw in tail.splitlines():
+        if b'"custom-title"' in raw or b'"ai-title"' in raw:
+            try:
+                o = json.loads(raw)
+            except ValueError:
+                continue
+            found[o.get("type")] = o.get("customTitle") or o.get("aiTitle")
+    name = found.get("custom-title") or found.get("ai-title")
+    if not name:
+        for raw in head.splitlines():
+            try:
+                o = json.loads(raw)
+            except ValueError:
+                continue
+            if o.get("type") == "user" and not o.get("isMeta"):
+                c = (o.get("message") or {}).get("content")
+                if isinstance(c, list):
+                    c = " ".join(i.get("text", "") for i in c if isinstance(i, dict))
+                name = "(untitled) " + re.sub(r"<[^>]*>", " ", c or "")
+                break
+    return re.sub(r"\s+", " ", name or "(empty)").strip()[:80]
+
+
+def size(n):
+    return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k"
+
+
+def pick(rows, header, query=""):
+    """rows: (key, text). Returns the chosen keys."""
+    r = subprocess.run(
+        ["fzf", "--multi", "--exact", "--no-sort", "--cycle", "--marker=■ ",
+         "--highlight-line", "--color=bg+:#363c5c,gutter:-1,selected-bg:#6b4a12,selected-fg:#ffffff,marker:#ffa546",
+         "--bind=ctrl-a:select-all,ctrl-d:deselect-all", "--layout=reverse", "--height=80%", "--delimiter=\t",
+         "--with-nth=2", "--header=" + header, "--query=" + query],
+        input="\n".join(f"{k}\t{t}" for k, t in rows), stdout=subprocess.PIPE, text=True)
+    return [l.split("\t")[0] for l in r.stdout.splitlines()]
+
+
+def confirm(question):
+    try:
+        return input(question + " [y/N] ").strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
+
+def delete(query):
+    live = live_sessions()
+    paths = sorted(glob.glob(ROOT + "/projects/*/*.jsonl"), key=os.path.getmtime, reverse=True)
+    home = os.path.expanduser("~").replace("/", "-").replace("_", "-").replace(".", "-")
+    names, rows = {}, []
+    for p in paths:
+        if os.path.basename(p)[:-6] in live:
+            continue
+        names[p] = title(p)
+        when = datetime.datetime.fromtimestamp(os.path.getmtime(p)).strftime("%b %d %H:%M")
+        project = os.path.basename(os.path.dirname(p)).removeprefix(home).lstrip("-") or "~"
+        rows.append((p, f"{when}  {size(os.path.getsize(p)):>6}  {names[p]}  · {project[-45:]}"))
+    chosen = pick(rows, "Tab: mark one   Ctrl+A: mark all shown   Ctrl+D: unmark all   Enter: delete   Esc: cancel", query)
+    if not chosen:
+        return say("Nothing deleted.")
+    to_trash(chosen, names)
+
+
+def to_trash(chosen, names):
+    for p in chosen:
+        print("  " + names[p])
+    if not confirm(f"Move {len(chosen)} session(s) to the trash?"):
+        return say("Nothing deleted.")
+    live = live_sessions()
+    done = 0
+    for p in chosen:
+        sid = os.path.basename(p)[:-6]
+        if sid in live:
+            say("Skipped, it is open now: " + names[p])
+            continue
+        box = os.path.join(TRASH, datetime.datetime.now().strftime("%Y%m%d-%H%M%S-") + sid)
+        os.makedirs(box, mode=0o700)
+        parts = [q for q in (p, p[:-6], f"{ROOT}/file-history/{sid}") if os.path.exists(q)]
+        info = {"title": names[p], "items": [[f"item{i}", os.path.relpath(q, ROOT)] for i, q in enumerate(parts)]}
+        with open(box + "/info.json", "w") as h:  # written first, so a restore is always possible
+            json.dump(info, h, ensure_ascii=False)
+        for (name, _), q in zip(info["items"], parts):
+            shutil.move(q, os.path.join(box, name))
+        done += 1
+    if done:
+        say(f"Moved {done} session(s) to the trash. Undo with: cdel --restore")
+
+
+def restore():
+    rows = []
+    for f in sorted(glob.glob(TRASH + "/*/info.json"), reverse=True):
+        with open(f) as h:
+            rows.append((os.path.dirname(f), os.path.basename(os.path.dirname(f))[:15] + "  " + json.load(h)["title"]))
+    if not rows:
+        return say("The trash is empty.")
+    for box in pick(rows, "Tab: mark one   Ctrl+A: mark all shown   Ctrl+D: unmark all   Enter: restore   Esc: cancel"):
+        with open(box + "/info.json") as h:
+            info = json.load(h)
+        todo = [(os.path.join(box, n), os.path.join(ROOT, rel)) for n, rel in info["items"]]
+        todo = [(a, b) for a, b in todo if os.path.lexists(a)]
+        if any(os.path.lexists(b) for _, b in todo):
+            say("Skipped, it already exists: " + info["title"])
+            continue
+        for a, b in todo:
+            os.makedirs(os.path.dirname(b), exist_ok=True)
+            shutil.move(a, b)
+        os.remove(box + "/info.json")
+        os.rmdir(box)
+        say("Restored: " + info["title"])
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+    elif not shutil.which("fzf"):
+        sys.exit("cdel needs fzf: https://github.com/junegunn/fzf")
+    elif args[:1] == ["--ids"]:  # used by cwork, which has already shown the list
+        found = [p for i in args[1:] for p in glob.glob(f"{ROOT}/projects/*/{glob.escape(i)}.jsonl")]
+        to_trash(found, {p: title(p) for p in found})
+    elif args == ["--last"]:
+        if os.path.exists(LAST):
+            with open(LAST) as h:
+                print(h.read())
+    else:
+        os.makedirs(os.path.dirname(LAST), exist_ok=True)
+        with open(LAST, "w"):
+            pass  # a cancelled run must not repeat the previous report
+        restore() if args == ["--restore"] else delete(" ".join(args))
+        with open(LAST, "w") as h:
+            h.write("\n".join(report))

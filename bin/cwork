@@ -1,0 +1,455 @@
+#!/usr/bin/python3 -I
+"""Find what you worked on, by day, and continue it, in either of two Claude Code accounts.
+
+  cwork              list your work, newest first; Enter continues it
+  cwork TEXT         same list, filtered: "yesterday", "kafka", "yesterday kafka"
+                     (also searches everything you typed in the sessions)
+  cwork --restore    bring back deleted chats
+
+In the list: Ctrl+V shows the whole chat, also the part from before it was continued in the other account.
+Ctrl+F forks a chat: a second one with the same history, and both stay.
+Ctrl+R renames a chat and keeps its account label. Tab marks chats, Ctrl+A marks all shown, Ctrl+X deletes the marked ones (to a trash folder).
+"""
+import datetime, glob, json, os, re, readline, shlex, shutil, subprocess, sys
+
+ROOT = os.path.expanduser("~/.claude")
+CACHE = os.path.expanduser("~/.cache/cwork.json")
+PICK = os.path.expanduser("~/.cache/cwork-pick.json")  # the choice, for /cwork in Claude Code
+VERSION = 5
+BLUE, YELLOW, DIM, BOLD, END = "\033[38;2;86;180;233m", "\033[38;2;245;225;110m", "\033[2m", "\033[1m", "\033[0m"
+
+
+def live_sessions():
+    ids = set()
+    for f in glob.glob(ROOT + "/sessions/*.json") + glob.glob(ROOT + "1/sessions/*.json"):
+        try:
+            with open(f) as h:
+                o = json.load(h)
+            os.kill(o["pid"], 0)
+            ids.add(o["sessionId"])
+        except PermissionError:
+            ids.add(o["sessionId"])
+        except (OSError, ValueError, KeyError):
+            pass
+    return ids
+
+
+def clean(text):
+    return re.sub(r"\s+", " ", re.sub(r"[\x00-\x1f\x7f]", " ", text)).strip()
+
+
+def prompt_text(o):
+    """What the person typed, or '' for tool results, commands and injected text."""
+    if o.get("isMeta") or o.get("isSidechain") or o.get("isCompactSummary"):
+        return ""
+    c = (o.get("message") or {}).get("content")
+    if isinstance(c, list):
+        if any(isinstance(i, dict) and i.get("type") == "tool_result" for i in c):
+            return ""
+        c = " ".join(i.get("text", "") for i in c if isinstance(i, dict) and i.get("type") == "text")
+    c = re.sub(r"<system-reminder[^>]*>.*?</system-reminder[^>]*>", " ", c or "", flags=re.S)
+    if re.match(r"\s*(<(command-|local-command|task-notification|bash-|agent-message)|\[Request interrupted)", c):
+        c = re.sub(r"<(command-[a-z]+|local-command-[a-z]+|task-notification|bash-[a-z]+|agent-message)[^>]*>.*?</\1>", " ", c, flags=re.S)
+        c = re.sub(r"\[Request interrupted by user[^\]]*\]", " ", c)
+    return clean(re.sub(r"<[^>]*>", " ", c))
+
+
+def read_tokens(u):
+    return sum(u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+
+
+def short(n):
+    return f"{n / 1e6:.1f}M" if n >= 999_500 else f"{n / 1e3:.0f}k" if n >= 1000 else str(n)
+
+
+def read(path):
+    info = {"title": "", "recap": "", "last": "", "prompts": [], "dir": "", "owner": "", "end": "", "copied": {},
+            "context": 0, "total": 0, "written": 0}
+    ai, cwds, usage = "", [], {}
+    with open(path, errors="replace") as h:
+        for line in h:
+            try:
+                o = json.loads(line)
+            except ValueError:
+                continue
+            kind = o.get("type")
+            if o.get("cwd") and (not cwds or cwds[-1] != o["cwd"]):
+                cwds.append(o["cwd"])
+            if not o.get("isSidechain") and (kind == "assistant" or kind == "user" and prompt_text(o)):
+                info["end"] = o.get("uuid") or info["end"]
+                if o.get("forkedFrom"):
+                    info["copied"][o["forkedFrom"]["sessionId"]] = o["forkedFrom"]["messageUuid"]
+            if kind == "custom-title":
+                info["title"] = o.get("customTitle") or info["title"]
+            elif kind == "session-owner":
+                info["owner"] = o.get("accountUuid") or info["owner"]
+            elif kind == "ai-title":
+                ai = o.get("aiTitle") or ai
+            elif kind == "system" and o.get("subtype") == "away_summary":
+                info["recap"] = clean(re.sub(r"\((disable|turn off) recaps in /config\)", "", str(o.get("content") or "")))
+            elif kind == "assistant":
+                m = o.get("message") or {}
+                if m.get("usage") and m.get("model") != "<synthetic>":
+                    usage[m.get("id")] = m["usage"]  # one answer is stored as several lines
+                    if not o.get("isSidechain"):
+                        info["context"] = read_tokens(m["usage"])
+            elif kind == "user":
+                text = prompt_text(o)
+                if text:
+                    info["prompts"].append(text[:300])
+                    info["last"] = max(info["last"], o.get("timestamp", ""))
+    info["written"] = sum(u.get("output_tokens") or 0 for u in usage.values())
+    info["total"] = info["written"] + sum(read_tokens(u) for u in usage.values())
+    info["title"] = clean(info["title"] or ai or (info["prompts"] or [""])[0][:60])
+    # claude --resume looks in the project of the folder it starts in.
+    project = os.path.basename(os.path.dirname(path))
+    fits = [c for c in cwds if re.sub(r"[^A-Za-z0-9]", "-", c) == project]
+    info["dir"] = (fits or cwds or [""])[-1]
+    return info
+
+
+def sessions(with_empty=False):
+    try:
+        with open(CACHE) as h:
+            old = json.load(h)
+        old = old["items"] if old.get("version") == VERSION else {}
+    except (OSError, ValueError, KeyError):
+        old = {}
+    items = {}
+    for p in glob.glob(ROOT + "/projects/*/*.jsonl"):
+        try:
+            st = os.stat(p)
+            stamp = [st.st_mtime_ns, st.st_size]
+            items[p] = old[p] if p in old and old[p]["stamp"] == stamp else {**read(p), "stamp": stamp}
+        except OSError:
+            continue
+    tmp = f"{CACHE}.{os.getpid()}"
+    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+    with open(os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "w") as h:
+        json.dump({"version": VERSION, "items": items}, h, ensure_ascii=False)
+    os.replace(tmp, CACHE)
+    found = [(p, i) for p, i in items.items() if i["prompts"] and i["last"]]
+    # Continuing in the other account makes a copy. While the older chat still ends where it was copied, show only
+    # the copy. A fork in the same account was made on purpose, so both stay. Comparing what was typed is not
+    # enough: the copy of a compacted chat starts in the middle.
+    by_id = {os.path.basename(p)[:-6]: i for p, i in found}
+    newer = {a: sid for sid, i in by_id.items() for a, end in i["copied"].items()
+             if a in by_id and a != sid and by_id[a]["end"] == end and account(by_id[a])[0] != account(i)[0]}
+    for a in newer:  # the search still finds what was typed in the hidden ones
+        sid = newer[a]
+        while sid in newer:
+            sid = newer[sid]
+        by_id[sid].setdefault("older", []).extend(by_id[a]["prompts"])
+    found = [(p, i) for p, i in found if os.path.basename(p)[:-6] not in newer]
+    found.sort(key=lambda x: x[1]["last"], reverse=True)
+    if with_empty:  # last, only there to be deleted
+        empty = [(p, i) for p, i in items.items() if not (i["prompts"] and i["last"])]
+        for p, i in empty:
+            i["last"] = datetime.datetime.fromtimestamp(i["stamp"][0] / 1e9, datetime.timezone.utc).isoformat()
+        found += sorted(empty, key=lambda x: x[1]["last"], reverse=True)
+    return found
+
+
+def when(info):
+    t = datetime.datetime.fromisoformat(info["last"].replace("Z", "+00:00")).astimezone()
+    days = (datetime.date.today() - t.date()).days
+    day = {0: "Today", 1: "Yesterday"}.get(days) or t.strftime("%a %b %d")
+    return day, t.strftime("%H:%M")
+
+
+def owners():
+    """Account id -> command. The owner opens a chat directly; the other one is asked to copy it."""
+    out = {}
+    for label, f in (("claude", "~/.claude.json"), ("claude1", "~/.claude1/.claude.json")):
+        try:
+            with open(os.path.expanduser(f)) as h:
+                out[json.load(h)["oauthAccount"]["accountUuid"]] = label
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return out
+
+
+OWNERS = owners()
+
+
+def names():
+    """What to call the accounts on screen: install.sh --names writes this file."""
+    out = {"claude": "claude", "claude1": "claude1"}
+    try:
+        with open(ROOT + "/account-names.json") as h:
+            out.update({k: str(v) for k, v in json.load(h).items() if k in out})
+    except (OSError, ValueError, AttributeError):
+        pass
+    return out
+
+
+NAMES = names()
+LABELS = {**{v: k for k, v in NAMES.items()}, "claude": "claude", "claude1": "claude1"}  # also in older titles
+LABEL = r"\[(" + "|".join(map(re.escape, LABELS)) + r")\] "
+
+
+def account(info):
+    """The account a chat belongs to, and its title without the label."""
+    m = re.match(LABEL, info["title"])
+    title = re.sub(r"( \(Branch\))+$", "", info["title"][m.end():] if m else info["title"])
+    return OWNERS.get(info["owner"]) or (LABELS[m[1]] if m else "claude"), title
+
+
+def folder(info):
+    home = os.path.expanduser("~")
+    d = re.sub(r"/\.claude/worktrees/", " ⑂ ", info["dir"])
+    return d.replace(home + "/", "").replace(home, "~")
+
+
+def preview(sid):
+    for p, i in sessions(with_empty=True):
+        if os.path.basename(p)[:-6] != sid:
+            continue
+        if not i["prompts"]:
+            return print("An empty chat: nothing was typed in it. Ctrl+X deletes it.")
+        acc, title = account(i)
+        print(f"{BOLD}{title}{END}   {BLUE}{NAMES[acc]}{END}   {DIM}{folder(i)} · {len(i['prompts'])} messages from you{END}")
+        print(f"{YELLOW}Tokens:{END} {short(i['context'])} in context {DIM}(as ctx in the status line){END} · "
+              f"{short(i['written'])} written by Claude · {short(i['total'])} processed in all {DIM}(mostly re-reads from cache){END}")
+        if i["recap"]:
+            print(f"{YELLOW}Recap:{END} {i['recap']}")
+        print(f"{YELLOW}Started with:{END} {i['prompts'][0][:200]}")
+        for text in i["prompts"][1:][-4:]:
+            print(f"{DIM}  you:{END} {text[:160]}")
+
+
+def messages(sid, until=""):
+    """(time, who, text) of a chat. A copy lacks what was compacted, so its older part comes from the original."""
+    path = next(iter(glob.glob(f"{ROOT}/projects/*/{glob.escape(sid)}.jsonl")), None)
+    if not path:
+        return None
+    copied, own, origin = [], [], None
+    with open(path, errors="replace") as h:
+        for line in h:
+            try:
+                o = json.loads(line)
+            except ValueError:
+                continue
+            kind = o.get("type")
+            if o.get("isSidechain") or kind not in ("user", "assistant"):
+                continue
+            if kind == "user":
+                who, text = "You", prompt_text(o)
+                if not text:
+                    continue
+            else:
+                c = (o.get("message") or {}).get("content")
+                c = [{"type": "text", "text": c}] if isinstance(c, str) else c or []
+                who = "Claude"
+                text = "\n".join(i["text"] for i in c if isinstance(i, dict) and i.get("type") == "text")
+                text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text).strip()
+            if o.get("forkedFrom"):
+                origin = o["forkedFrom"]["sessionId"], o["forkedFrom"]["messageUuid"]
+            if text:
+                (copied if o.get("forkedFrom") else own).append((o.get("timestamp", ""), who, text))
+            if until and o.get("uuid") == until:
+                break
+    older = messages(*origin) if origin and origin[0] != sid else None
+    return (copied if older is None else older) + own  # the original may have been deleted
+
+
+def show(sid):
+    out = []
+    for at, who, text in messages(sid) or []:
+        t = datetime.datetime.fromisoformat(at.replace("Z", "+00:00")).astimezone().strftime("%b %d %H:%M") if at else ""
+        out.append(f"{YELLOW if who == 'You' else BLUE}{BOLD}{who}{END} {DIM}{t}{END}\n{text}\n")
+    subprocess.run(["less", "-R", "+G", "-P", "Up/PgUp = older   g = start   / = search   q = back"],
+                   input="\n".join(out) or "Nothing was typed in this chat.", text=True)
+
+
+def pick(query, keys, current=""):
+    live, rows, choice = live_sessions(), [], {}
+    wide = max(map(len, NAMES.values()))
+    for p, i in sessions(with_empty=True):
+        sid = os.path.basename(p)[:-6]
+        day, clock = when(i)
+        acc, title = account(i)
+        title = title if len(title) <= 38 else title[:37] + "…"
+        title = title or "(empty)"
+        about = i["recap"] or (i["prompts"] or ["(empty) nothing was typed"])[-1]
+        about = about if len(about) <= 170 else about[:169] + "…"
+        mark = f"{YELLOW}open{END} " if sid in live else ""
+        if sid == current:
+            mark = f"{YELLOW}◀ you are here{END} "
+        # Far right, out of sight, so that the search also finds what was typed.
+        hidden = " " * 200 + " ".join(i["prompts"])[-6000:] + " " + " ".join(i.get("older", []))[-6000:]
+        ctx = short(i["context"]) if i["context"] else "-"
+        rows.append(f"{sid}\t{BLUE}{day:<10}{END} {clock} {DIM}{NAMES[acc]:<{wide}}{END} {YELLOW}{ctx:>5}{END} {BOLD}{title:<38}{END} {mark}{DIM}{about}{END}{hidden}")
+        choice[sid] = {"id": sid, "dir": i["dir"], "account": acc, "title": title, "name": account(i)[1], "open": sid in live}
+    r = subprocess.run(
+        ["fzf", "--ansi", "--exact", "--no-sort", "--cycle", "--no-hscroll", "--layout=reverse", "--height=100%",
+         "--delimiter=\t", "--with-nth=2", "--query=" + query, "--header=" + keys, "--multi", "--marker=■ ",
+         "--bind=ctrl-a:select-all,ctrl-d:deselect-all",
+         # Opening takes the row under the pointer; only deleting takes the marked ones.
+         "--bind=enter:deselect-all+print(open)+accept,ctrl-o:deselect-all+print(other)+accept,ctrl-x:print(delete)+accept,ctrl-r:deselect-all+print(rename)+accept,ctrl-f:deselect-all+print(fork)+accept",
+         "--bind=ctrl-v:execute(" + shlex.quote(os.path.realpath(__file__)) + " --show {1})",
+         "--print-query",
+         "--highlight-line",
+         # Marked rows: amber box and a square. Row under the pointer: blue box, as in the status line.
+         "--color=hl:#f5e16e,hl+:#f5e16e,pointer:#56b4e9,prompt:#56b4e9,bg+:#363c5c,gutter:-1,"
+         "selected-bg:#6b4a12,selected-fg:#ffffff,selected-hl:#f5e16e,marker:#ffa546",
+         "--preview=" + shlex.quote(os.path.realpath(__file__)) + " --preview {1}",
+         "--preview-window=down,10,wrap"],
+        input="\n".join(rows), stdout=subprocess.PIPE, text=True)
+    query, *out = r.stdout.splitlines() or [""]
+    if len(out) < 2:
+        return None
+    ids = [l.split("\t")[0] for l in out[1:]]
+    if out[0] == "delete":
+        subprocess.run([os.path.expanduser("~/.local/bin/cdel"), "--ids"] + ids)
+        return pick(query, keys, current)  # back to the list, without them
+    if out[0] == "rename":
+        rename(ids[0])
+        return pick(query, keys, current)
+    chosen = choice[ids[0]]
+    if out[0] == "other":
+        chosen["account"] = other(chosen["account"])
+    chosen["fork"] = out[0] == "fork"
+    return chosen
+
+
+def rename(sid):
+    path, info = next((p, i) for p, i in sessions(with_empty=True) if os.path.basename(p)[:-6] == sid)
+    acc, old = account(info)
+    readline.set_startup_hook(lambda: readline.insert_text(old))
+    try:
+        new = clean(input(f"New name ({NAMES[acc]}): "))
+    except (EOFError, KeyboardInterrupt):
+        return print()
+    finally:
+        readline.set_startup_hook()
+    new = re.sub(f"^({LABEL})+", "", new)
+    if not new or new == old:
+        return None
+    if sid in live_sessions():  # its window would write the old name back
+        input("This chat is open. Use /rename inside it instead. Press Enter. ")
+        return None
+    name = f"[{NAMES[acc]}] {new}"
+    st = os.stat(path)
+    with open(path, "rb+") as h:
+        h.seek(0, os.SEEK_END)
+        if h.tell():
+            h.seek(-1, os.SEEK_END)
+            if h.read(1) != b"\n":
+                h.write(b"\n")
+        h.write((json.dumps({"type": "custom-title", "customTitle": name, "sessionId": sid},
+                            ensure_ascii=False, separators=(",", ":")) + "\n").encode())
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    side = path[:-6] + "/custom-title.json"
+    if os.path.exists(side):
+        with open(side) as h:
+            o = json.load(h)
+        o.update(customTitle=name, by="user", at=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"))
+        with open(side, "w") as h:
+            json.dump(o, h, ensure_ascii=False, separators=(",", ":"))
+
+
+def other(acc):
+    return "claude" if acc == "claude1" else "claude1"
+
+
+def problem(chosen, current="", account_now=""):
+    """Why this chat cannot be opened now, or ''."""
+    name = f"\"{chosen['title']}\""
+    if not os.path.isdir(chosen["dir"]):
+        return f"Its folder is gone: {chosen['dir']}. Recreate it, then try again."
+    if chosen.get("fork"):  # a new chat, so it does not matter where the first one is open
+        return ""
+    if chosen["id"] == current and chosen["account"] == account_now:
+        return f"You are already in {name}."
+    if chosen["open"] and chosen["id"] != current:
+        return f"{name} is already open in another window."
+    return ""
+
+
+def command(chosen):
+    drop = ("CLAUDE_CONFIG_DIR", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")
+    env = {k: v for k, v in os.environ.items() if k not in drop}
+    if chosen["account"] == "claude1":
+        env["CLAUDE_CONFIG_DIR"] = ROOT + "1"
+    argv = ["claude", "--resume", chosen["id"]]
+    if chosen.get("fork"):
+        argv += ["--fork-session", "--name", f"[{NAMES[chosen['account']]}] {chosen['name'][:80]} ⑂"]
+    return argv, env
+
+
+def inside_claude(args):
+    """--inside SESSION_ID [--switch | words]: run by /cwork and /cswitch, with the terminal in hand.
+
+    The chosen chat opens on top of the current one, which waits until it is left. If by then the current one
+    is only the older part of a copy, it closes too ("leave"), so that nobody goes on in it by mistake.
+    """
+    current, rest = args[0], args[1:]
+    now = "claude1" if os.environ.get("CLAUDE_CONFIG_DIR", "").rstrip("/").endswith(".claude1") else "claude"
+
+    def answer(text, leave=False):
+        with open(PICK, "w") as h:
+            json.dump({"text": text, "leave": leave}, h)
+
+    answer("Nothing chosen.")
+    if rest[:1] == ["--switch"]:
+        # The other account continues a copy, so the chat waiting here is never written by two at once.
+        chosen = next(({"id": current, "dir": i["dir"], "account": other(now), "title": account(i)[1], "open": True}
+                       for p, i in sessions() if os.path.basename(p)[:-6] == current), None)
+        if not chosen:
+            return answer("This chat has no messages yet, so there is nothing to switch.")
+    elif rest == ["--restore"]:
+        main(rest)
+        return answer("Closed the trash.")
+    else:
+        here = f"You are in: {BOLD}{BLUE}● {NAMES[now]}{END}\n"
+        chosen = pick(" ".join(rest), here + KEYS, current)
+        if not chosen:
+            return None
+    why = problem(chosen, current, now)
+    if why:
+        return answer(why)
+    argv, env = command(chosen)
+    print("\033[2J\033[H", end="", flush=True)
+    subprocess.run(argv, cwd=chosen["dir"], env=env)
+    # Written only now: a /cwork inside the chosen chat uses the same file.
+    back = f"Back from \"{chosen['title']}\" ({NAMES[chosen['account']]})."
+    listed = {os.path.basename(p)[:-6] for p, i in sessions(with_empty=True)}
+    if current in listed or not glob.glob(f"{ROOT}/projects/*/{glob.escape(current)}.jsonl"):
+        return answer(back)
+    return answer(f"{back} It continues this chat, so this older copy closes.", leave=True)
+
+
+KEYS = ("Enter: continue    Ctrl+O: continue in the other account    Ctrl+V: read whole chat    Esc: cancel\n"
+        "Tab: mark    Ctrl+A: mark all shown    Ctrl+D: unmark all    Ctrl+X: delete    Ctrl+R: rename    Ctrl+F: fork\n"
+        "Columns: day, time, account, tokens in context, name, recap")
+
+
+def main(args):
+    if args[:1] in (["-h"], ["--help"]):
+        return print(__doc__.strip())
+    if args[:1] == ["--preview"]:
+        return preview(args[1])
+    if args[:1] == ["--show"]:
+        return show(args[1])
+    if args[:1] == ["--picked"]:
+        with open(PICK) as h:
+            return print(h.read())
+    if not shutil.which("fzf"):
+        sys.exit("cwork needs fzf: https://github.com/junegunn/fzf")
+    if args == ["--restore"]:
+        return subprocess.run([os.path.expanduser("~/.local/bin/cdel"), "--restore"])
+    if args[:1] == ["--inside"]:
+        return inside_claude(args[1:])
+    chosen = pick(" ".join(args), KEYS)
+    if not chosen:
+        return None
+    if problem(chosen):
+        sys.exit(problem(chosen))
+    argv, env = command(chosen)
+    os.chdir(chosen["dir"])
+    os.execvpe(argv[0], argv, env)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
