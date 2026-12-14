@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stands in for Claude Code while the README animations are recorded: shows what would open, and saves
 what Claude Code would save (a copy for the other account, or a fork), so that the list shows the result."""
-import json, os, pathlib, sys, uuid
+import json, os, pathlib, shutil, subprocess, sys, uuid
 
 args = sys.argv[1:]
 if "--resume" not in args:
@@ -30,3 +30,9 @@ print("\033[2J\033[H\n"
       f"   \033[1m{title}\033[0m\n"
       f"   account: \033[38;2;86;180;233m{account}\033[0m\n"
       f"   opened:  {how}\n")
+tokens = next(r["message"]["usage"]["input_tokens"] for r in reversed(rows) if "usage" in r.get("message", {}))
+info = {"model": {"display_name": "Opus"}, "context_window": {"remaining_percentage": 100 - tokens // 10_000,
+        "context_window_size": 1_000_000, "current_usage": {"input_tokens": tokens}}}
+line = subprocess.run([home / ".claude/statusline/statusline.sh", "claude1" if second else "claude"], input=json.dumps(info),
+                      env={**os.environ, "COLUMNS": str(shutil.get_terminal_size().columns)}, capture_output=True, text=True)
+print("  " + line.stdout + "\n")
