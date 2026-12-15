@@ -15,7 +15,7 @@ import datetime, glob, json, os, re, readline, shlex, shutil, subprocess, sys
 ROOT = os.path.expanduser("~/.claude")
 CACHE = os.path.expanduser("~/.cache/cwork.json")
 PICK = os.path.expanduser("~/.cache/cwork-pick.json")  # the choice, for /cwork in Claude Code
-VERSION = 5
+VERSION = 6
 BLUE, YELLOW, DIM, BOLD, END = "\033[38;2;86;180;233m", "\033[38;2;245;225;110m", "\033[2m", "\033[1m", "\033[0m"
 
 
@@ -63,7 +63,7 @@ def short(n):
 
 
 def read(path):
-    info = {"title": "", "recap": "", "last": "", "prompts": [], "dir": "", "owner": "", "end": "", "copied": {},
+    info = {"title": "", "recap": "", "last": "", "prompts": [], "dir": "", "owner": "", "end": "", "copied": {}, "derived": [],
             "context": 0, "total": 0, "written": 0}
     ai, cwds, usage = "", [], {}
     with open(path, errors="replace") as h:
@@ -83,6 +83,8 @@ def read(path):
                 info["title"] = o.get("customTitle") or info["title"]
             elif kind == "session-owner":
                 info["owner"] = o.get("accountUuid") or info["owner"]
+            elif kind == "derived-from":
+                info["derived"] = list({x["id"] for x in o.get("sessions", []) if x.get("via") in ("branch", "fork")})
             elif kind == "ai-title":
                 ai = o.get("aiTitle") or ai
             elif kind == "system" and o.get("subtype") == "away_summary":
@@ -106,6 +108,11 @@ def read(path):
     fits = [c for c in cwds if re.sub(r"[^A-Za-z0-9]", "-", c) == project]
     info["dir"] = (fits or cwds or [""])[-1]
     return info
+
+
+def holds(path, message):
+    with open(path, errors="replace") as h:
+        return any(f'"{message}"' in line and json.loads(line).get("uuid") == message for line in h)
 
 
 def sessions(with_empty=False):
@@ -133,8 +140,17 @@ def sessions(with_empty=False):
     # the copy. A fork in the same account was made on purpose, so both stay. Comparing what was typed is not
     # enough: the copy of a compacted chat starts in the middle.
     by_id = {os.path.basename(p)[:-6]: i for p, i in found}
+    path_of = {os.path.basename(p)[:-6]: p for p, i in found}
     newer = {a: sid for sid, i in by_id.items() for a, end in i["copied"].items()
              if a in by_id and a != sid and by_id[a]["end"] == end and account(by_id[a])[0] != account(i)[0]}
+    # Claude Code can also go on with a chat under a new id in the same account. That is the same chat if it has the
+    # same name and holds all of the old one; a fork made on purpose has another name.
+    for sid, i in by_id.items():
+        for a in i["derived"]:
+            if a in by_id and a not in newer and (by_id[a]["last"], a) < (i["last"], sid) and \
+                    re.sub(LABEL, "", by_id[a]["title"]) == re.sub(LABEL, "", i["title"]) and \
+                    account(by_id[a])[0] == account(i)[0] and holds(path_of[sid], by_id[a]["end"]):
+                newer[a] = sid
     for a in newer:  # the search still finds what was typed in the hidden ones
         sid = newer[a]
         while sid in newer:

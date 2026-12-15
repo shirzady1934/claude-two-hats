@@ -78,11 +78,20 @@ try:
     chat("base", "A", talk("base", 1))
     chat("fork", "A", copied(talk("base", 1), "base") + talk("fork", 2))
 
+    # Continued under a new id in the same account: only the newest shows, unless it has another name.
+    for old, new, name in (("run", "rerun", "Same"), ("keep", "keep2", "Same ⑂")):
+        first = talk(old, 1)
+        chat(old, "A", first + [{"type": "custom-title", "customTitle": "[claude] Same"}])
+        chat(new, "A", first + talk(new, 2) + [
+            {"type": "derived-from", "sessions": [{"id": old, "via": "fork"}]},
+            {"type": "custom-title", "customTitle": f"[claude] {name}"}])
+
     loader = importlib.machinery.SourceFileLoader("cwork", str(home / ".local/bin/cwork"))
     cwork = importlib.util.module_from_spec(importlib.util.spec_from_loader("cwork", loader))
     loader.exec_module(cwork)
     shown = {os.path.basename(p)[:-6] for p, _ in cwork.sessions()}
-    assert shown == {"own", "both", "copy", "tail", "split", "split2", "base", "fork"}, shown
+    assert shown == {"own", "both", "copy", "tail", "split", "split2", "base", "fork",
+                     "rerun", "keep", "keep2"}, shown
     said = [text for _, who, text in cwork.messages("tail") if who == "You"]
     assert said == ["message 1", "message 2", "message 3", "message 4"], said
 
