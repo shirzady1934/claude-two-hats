@@ -3,8 +3,12 @@
 # that last opened or continued it.
 # Usage: tag-session.sh <claude|claude1>
 names="$HOME/.claude/account-names.json" # written by install.sh --names
-label=$(jq -r --arg a "$1" '.[$a] // $a' "$names" 2>/dev/null) || label=""
-label="${label:-$1}"
+me="$1"
+# Started in the home folder, the second account also gets ~/.claude/settings.json, as the settings of that folder,
+# and with it the wrong label. So the config folder in use decides.
+[[ "${CLAUDE_CONFIG_DIR%/}" == */.claude1 ]] && me=claude1
+label=$(jq -r --arg a "$me" '.[$a] // $a' "$names" 2>/dev/null) || label=""
+label="${label:-$me}"
 input=$(cat)
 event=$(jq -r '.hook_event_name' <<<"$input")
 title=$(jq -r '.session_title // empty' <<<"$input")

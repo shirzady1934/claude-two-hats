@@ -122,6 +122,14 @@ try:
     (usage / "last-try").touch()  # fresh, so that the status line does not start Claude Code to ask
     line = subprocess.run([home / ".claude/statusline/statusline.sh", "claude1"], capture_output=True, text=True, input="{}")
     assert "● work" in line.stdout and "personal" in line.stdout, line
+
+    # Started in the home folder, the second account gets the settings of the first one too, with its label.
+    second = {**os.environ, "CLAUDE_CONFIG_DIR": str(home / ".claude1")}
+    line = subprocess.run([home / ".claude/statusline/statusline.sh", "claude"], capture_output=True, text=True, input="{}", env=second)
+    assert "● work" in line.stdout, line
+    tag = subprocess.run([home / ".claude/hooks/tag-session.sh", "claude"], capture_output=True, text=True, env=second,
+                         input=json.dumps({"hook_event_name": "SessionStart", "session_title": "[personal] My chat"}))
+    assert json.loads(tag.stdout)["hookSpecificOutput"]["sessionTitle"] == "[work] My chat"
     print("ok")
 finally:
     shutil.rmtree(home)

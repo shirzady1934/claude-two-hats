@@ -7,6 +7,9 @@
 # When the line is too long it gives up, in this order: bar length, "left" after ctx,
 # the context size, more bar length, the countdowns, the weekly dates.
 me="$1"
+# Started in the home folder, the second account also gets ~/.claude/settings.json, as the settings of that folder,
+# and with it the wrong label. So the config folder in use decides.
+[[ "${CLAUDE_CONFIG_DIR%/}" == */.claude1 ]] && me=claude1
 dir="$HOME/.claude/statusline"
 cache="$HOME/.cache/claude-usage"
 input=$(cat)
