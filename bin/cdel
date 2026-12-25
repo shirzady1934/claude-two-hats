@@ -24,11 +24,9 @@ def live_sessions():
         try:
             with open(f) as h:
                 o = json.load(h)
-            os.kill(o["pid"], 0)
+            os.kill(o["pid"], 0)  # PermissionError: the pid now belongs to another user, so it is not Claude Code
             ids.add(o["sessionId"])
-        except PermissionError:
-            ids.add(o["sessionId"])
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError):
             pass
     return ids
 
@@ -88,7 +86,7 @@ def confirm(question):
 def delete(query):
     live = live_sessions()
     paths = sorted(glob.glob(ROOT + "/projects/*/*.jsonl"), key=os.path.getmtime, reverse=True)
-    home = os.path.expanduser("~").replace("/", "-").replace("_", "-").replace(".", "-")
+    home = re.sub(r"[^A-Za-z0-9]", "-", os.path.expanduser("~"))  # how Claude Code names project folders
     names, rows = {}, []
     for p in paths:
         if os.path.basename(p)[:-6] in live:
@@ -115,7 +113,12 @@ def to_trash(chosen, names):
         if sid in live:
             say("Skipped, it is open now: " + names[p])
             continue
+        # One id can be in two project folders, and both are moved in the same second.
         box = os.path.join(TRASH, datetime.datetime.now().strftime("%Y%m%d-%H%M%S-") + sid)
+        n = 1
+        while os.path.lexists(box):
+            n += 1
+            box = os.path.join(TRASH, datetime.datetime.now().strftime("%Y%m%d-%H%M%S-") + f"{sid}-{n}")
         os.makedirs(box, mode=0o700)
         parts = [q for q in (p, p[:-6], f"{ROOT}/file-history/{sid}") if os.path.exists(q)]
         info = {"title": names[p], "items": [[f"item{i}", os.path.relpath(q, ROOT)] for i, q in enumerate(parts)]}
@@ -151,8 +154,16 @@ def restore():
         say("Restored: " + info["title"])
 
 
+def remember(text):
+    os.makedirs(os.path.dirname(LAST), exist_ok=True)
+    with open(os.open(LAST, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "w") as h:  # it holds chat titles
+        h.write(text)
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
+    if args != ["--last"]:
+        remember("")  # a run that ends early must not repeat what the previous one did
     if args and args[0] in ("-h", "--help"):
         print(__doc__.strip())
     elif not shutil.which("fzf"):
@@ -160,14 +171,15 @@ if __name__ == "__main__":
     elif args[:1] == ["--ids"]:  # used by cwork, which has already shown the list
         found = [p for i in args[1:] for p in glob.glob(f"{ROOT}/projects/*/{glob.escape(i)}.jsonl")]
         to_trash(found, {p: title(p) for p in found})
+        if any(r.startswith("Skipped") for r in report):
+            try:
+                input("Press Enter. ")  # else the list would come back over it
+            except (EOFError, KeyboardInterrupt):
+                print()
     elif args == ["--last"]:
         if os.path.exists(LAST):
             with open(LAST) as h:
                 print(h.read())
     else:
-        os.makedirs(os.path.dirname(LAST), exist_ok=True)
-        with open(LAST, "w"):
-            pass  # a cancelled run must not repeat the previous report
         restore() if args == ["--restore"] else delete(" ".join(args))
-        with open(LAST, "w") as h:
-            h.write("\n".join(report))
+        remember("\n".join(report))

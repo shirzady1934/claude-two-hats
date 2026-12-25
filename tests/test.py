@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Installs into a throwaway home folder and checks the list rules there. Run: python3 tests/test.py"""
-import builtins, importlib.machinery, importlib.util, json, os, pathlib, shutil, subprocess, tempfile
+import builtins, importlib.machinery, re, importlib.util, json, os, pathlib, shutil, subprocess, tempfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 home = pathlib.Path(tempfile.mkdtemp())
@@ -43,6 +43,9 @@ try:
     chat("own", "B", talk("own", 1), root=".claude1")
     chat("both", "A", talk("both", 1, 2))
     chat("both", "A", talk("both", 1), root=".claude1")
+    # One that went on in the second account: its longer copy wins.
+    chat("grown", "A", talk("grown", 1))
+    chat("grown", "A", talk("grown", 1, 2), root=".claude1")
 
     # A running claude1 must stop the merge.
     running = home / ".claude1/sessions/1.json"
@@ -56,6 +59,7 @@ try:
     assert (home / ".claude1/projects").resolve() == (home / ".claude/projects").resolve()
     assert (home / ".claude" / PROJECT / "own.jsonl").exists()
     assert "message 2" in (home / ".claude" / PROJECT / "both.jsonl").read_text()
+    assert "message 2" in (home / ".claude" / PROJECT / "grown.jsonl").read_text()
     settings = json.loads((home / ".claude1/settings.json").read_text())
     assert settings["theme"] == "dark" and settings["statusLine"]["command"] == "mine"
     before = (home / ".claude/settings.json").read_text()
@@ -86,12 +90,40 @@ try:
             {"type": "derived-from", "sessions": [{"id": old, "via": "fork"}]},
             {"type": "custom-title", "customTitle": f"[claude] {name}"}])
 
+    # Switched after an interruption: Claude Code's own "No response requested." in the old chat changes nothing.
+    stop = talk("stop", 1)
+    made_up = {**record("stop", 9, "assistant"), "message": {"role": "assistant", "model": "<synthetic>",
+               "content": [{"type": "text", "text": "No response requested."}]}}
+    chat("stop", "A", stop + [made_up])
+    chat("stopcopy", "B", copied(stop, "stop") + talk("stopcopy", 2))
+    # A copy nobody wrote in, after /compact: only its first chat shows, and it goes with it when deleted.
+    chat("idle", "B", copied([record("long", 3, "assistant")], "tail"))
+    # Continued under a new id before anything new was typed: the last times are equal, the ids say nothing.
+    for old, new in (("tie-z", "tie-y"), ("tie-a", "tie-b")):
+        chat(old, "A", talk(old, 1) + [{"type": "custom-title", "customTitle": "[claude] Tie"},
+                                       {"type": "continued-in", "continuedInSessionId": new}])
+        chat(new, "A", talk(old, 1) + [{"type": "derived-from", "sessions": [{"id": old, "via": "fork"}]},
+                                       {"type": "custom-title", "customTitle": "[claude] Tie"}])
+    # A line cut off by a crash, with the next record on it, must not break the list.
+    broken = home / ".claude" / PROJECT / "tie-b.jsonl"
+    broken.write_text(broken.read_text() + '{"type":"user","uuid":"tie-a-1-assi{"type":"mode"}\n')
+
+    # A line of a shape Claude Code did not write before hides that chat, not the whole list.
+    chat("odd", "A", [{"type": "user", "uuid": "odd-1", "message": "plain text", "timestamp": "2026-01-01T00:01:00.000Z"}])
+
     loader = importlib.machinery.SourceFileLoader("cwork", str(home / ".local/bin/cwork"))
     cwork = importlib.util.module_from_spec(importlib.util.spec_from_loader("cwork", loader))
     loader.exec_module(cwork)
     shown = {os.path.basename(p)[:-6] for p, _ in cwork.sessions()}
-    assert shown == {"own", "both", "copy", "tail", "split", "split2", "base", "fork",
-                     "rerun", "keep", "keep2"}, shown
+    assert shown == {"own", "both", "grown", "copy", "tail", "split", "split2", "base", "fork",
+                     "rerun", "keep", "keep2", "stopcopy", "tie-y", "tie-b"}, shown
+    assert sorted(os.path.basename(p) for p in cwork.FOLDED["tail"]) == ["idle.jsonl", "long.jsonl"], cwork.FOLDED
+    # Renaming the newer one keeps the older one hidden.
+    builtins.input = lambda _: "Renamed"
+    cwork.rename("rerun")
+    assert "run" not in {os.path.basename(p)[:-6] for p, _ in cwork.sessions()}
+    # A chat that left the list cannot be renamed, and says so.
+    cwork.rename("run")
     said = [text for _, who, text in cwork.messages("tail") if who == "You"]
     assert said == ["message 1", "message 2", "message 3", "message 4"], said
 
@@ -102,6 +134,15 @@ try:
     chat("branched", "A", copied(talk("named", 1), "named") + branch)
     assert cwork.name_for("switched") == "[claude1] My chat"
     assert cwork.name_for("branched") == "" and cwork.name_for("named") == ""
+    chat("fresh", "B", copied(talk("named", 1), "named"))
+    assert cwork.name_for("fresh") == "?"  # its name is not written yet
+
+    # The answer of /cwork belongs to one chat, and is read only once.
+    cwork.inside_claude(["chat-1", "--switch"])
+    assert "no messages" in json.loads(subprocess.run([home / ".local/bin/cwork", "--picked", "chat-1"], capture_output=True,
+                                                      text=True).stdout)["text"]
+    again = subprocess.run([home / ".local/bin/cwork", "--picked", "chat-1"], capture_output=True, text=True).stdout
+    assert json.loads(again) == {"text": "Nothing chosen.", "leave": False}
 
     # Renaming changes the name in lists and the one in the window of the chat.
     builtins.input = lambda _: "New name"
@@ -130,6 +171,46 @@ try:
     tag = subprocess.run([home / ".claude/hooks/tag-session.sh", "claude"], capture_output=True, text=True, env=second,
                          input=json.dumps({"hook_event_name": "SessionStart", "session_title": "[personal] My chat"}))
     assert json.loads(tag.stdout)["hookSpecificOutput"]["sessionTitle"] == "[work] My chat"
+
+    # Opening a chat of the other account resumes the original first: its name stays as it is.
+    tag = subprocess.run([home / ".claude/hooks/tag-session.sh", "claude1"], capture_output=True, text=True, input=json.dumps(
+        {"hook_event_name": "SessionStart", "session_title": "[personal] Old", "transcript_path": str(home / ".claude" / PROJECT / "old.jsonl")}))
+    assert tag.stdout == "", tag.stdout
+    # Renaming the accounts again takes the old names off the titles.
+    assert install("--names", "home", "job").returncode == 0
+    tag = subprocess.run([home / ".claude/hooks/tag-session.sh", "claude"], capture_output=True, text=True,
+                         input=json.dumps({"hook_event_name": "SessionStart", "session_title": "[personal] Trip"}))
+    assert json.loads(tag.stdout)["hookSpecificOutput"]["sessionTitle"] == "[home] Trip", tag.stdout
+    # The weekly limit is full again once its reset has passed, and old numbers are not shown as current.
+    (usage / "claude1").write_text("Current session: 50% used · resets Jan 1, 2020, 7:30am (Etc/UTC)\n"
+                                   "Current week (all models): 90% used · resets Jan 1, 2020, 7:30am (Etc/UTC)\n")
+    (usage / "claude").write_text("Current session: 40% used\nCurrent week (all models): 40% used\n")
+    os.utime(usage / "claude", (0, 0))
+    line = subprocess.run([home / ".claude/statusline/statusline.sh", "claude1"], capture_output=True, text=True, input="{}",
+                          env={**os.environ, "COLUMNS": "200"}).stdout
+    plain = re.sub("\x1b\\[[0-9;]*m", "", line)
+    assert "job 5h ▬▬▬▬ 100%" in plain and "wk ▬▬▬▬ 100%" in plain and "home 5h ▬▬▬▬ ?" in plain, plain
+    # A reset given as a time alone is the next one, not today's that has passed.
+    (usage / "claude1").write_text("Current session: 50% used · resets 12:00am (Etc/UTC)\n")
+    line = subprocess.run([home / ".claude/statusline/statusline.sh", "claude1"], capture_output=True, text=True, input="{}",
+                          env={**os.environ, "COLUMNS": "200"}).stdout
+    plain = re.sub("\x1b\\[[0-9;]*m", "", line)
+    assert re.search(r"● job 5h ▬▬▬▬ 50% →\d+h\d\dm", plain), plain
+
+    # One id in two project folders: both go to the trash, each in a box of its own.
+    for project in ("projects/-work", "projects/-other"):
+        (home / ".claude" / project).mkdir(parents=True, exist_ok=True)
+        (home / ".claude" / project / "twice.jsonl").write_text(json.dumps(record("twice", 1)) + "\n")
+    trash = subprocess.run([home / ".local/bin/cdel", "--ids", "twice"], capture_output=True, text=True, input="y\n")
+    assert trash.returncode == 0 and "Moved 2" in trash.stdout, trash.stdout + trash.stderr
+    assert not list((home / ".claude/projects").glob("*/twice.jsonl"))
+    assert len(list((home / ".claude/session-trash").glob("*twice*/info.json"))) == 2
+
+    # Swapped names: the label each account writes now wins over the default one.
+    assert install("--names", "claude1", "claude").returncode == 0
+    loader.exec_module(cwork)
+    assert cwork.account({"title": "[claude] X", "owner": ""}) == ("claude1", "X")
+    assert cwork.account({"title": "[claude1] X (Branch 2)", "owner": ""}) == ("claude", "X")
     print("ok")
 finally:
     shutil.rmtree(home)

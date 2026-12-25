@@ -10,12 +10,13 @@ In the list: Ctrl+V shows the whole chat, also the part from before it was conti
 Ctrl+F forks a chat: a second one with the same history, and both stay.
 Ctrl+R renames a chat and keeps its account label. Tab marks chats, Ctrl+A marks all shown, Ctrl+X deletes the marked ones (to a trash folder).
 """
-import datetime, glob, json, os, re, readline, shlex, shutil, subprocess, sys
+import datetime, glob, json, os, re, readline, shlex, shutil, signal, subprocess, sys
 
 ROOT = os.path.expanduser("~/.claude")
 CACHE = os.path.expanduser("~/.cache/cwork.json")
-PICK = os.path.expanduser("~/.cache/cwork-pick.json")  # the choice, for /cwork in Claude Code
-VERSION = 6
+PICK = os.path.expanduser("~/.cache/cwork-pick-{}.json")  # the choice, for /cwork in Claude Code, one per chat
+CDEL = os.path.join(os.path.dirname(os.path.realpath(__file__)), "cdel")
+VERSION = 7
 BLUE, YELLOW, DIM, BOLD, END = "\033[38;2;86;180;233m", "\033[38;2;245;225;110m", "\033[2m", "\033[1m", "\033[0m"
 
 
@@ -25,16 +26,15 @@ def live_sessions():
         try:
             with open(f) as h:
                 o = json.load(h)
-            os.kill(o["pid"], 0)
+            os.kill(o["pid"], 0)  # PermissionError: the pid now belongs to another user, so it is not Claude Code
             ids.add(o["sessionId"])
-        except PermissionError:
-            ids.add(o["sessionId"])
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError):
             pass
     return ids
 
 
 def clean(text):
+    text = re.sub(r"[\ud800-\udfff]", "", text)  # half an emoji, cut by another program, cannot be written out
     return re.sub(r"\s+", " ", re.sub(r"[\x00-\x1f\x7f]", " ", text)).strip()
 
 
@@ -63,7 +63,7 @@ def short(n):
 
 
 def read(path):
-    info = {"title": "", "recap": "", "last": "", "prompts": [], "dir": "", "owner": "", "end": "", "copied": {}, "derived": [],
+    info = {"title": "", "recap": "", "last": "", "prompts": [], "dir": "", "owner": "", "end": "", "copied": {}, "derived": [], "continued": "", "titles": [],
             "context": 0, "total": 0, "written": 0}
     ai, cwds, usage = "", [], {}
     with open(path, errors="replace") as h:
@@ -72,19 +72,31 @@ def read(path):
                 o = json.loads(line)
             except ValueError:
                 continue
+            if not isinstance(o, dict):
+                continue
             kind = o.get("type")
             if o.get("cwd") and (not cwds or cwds[-1] != o["cwd"]):
                 cwds.append(o["cwd"])
-            if not o.get("isSidechain") and (kind == "assistant" or kind == "user" and prompt_text(o)):
+            # Claude Code's own replies ("No response requested.", errors) can come after a copy was made.
+            made_up = kind == "assistant" and (o.get("message") or {}).get("model") == "<synthetic>"
+            if not o.get("isSidechain") and not made_up and (kind == "assistant" or kind == "user" and prompt_text(o)):
                 info["end"] = o.get("uuid") or info["end"]
                 if o.get("forkedFrom"):
                     info["copied"][o["forkedFrom"]["sessionId"]] = o["forkedFrom"]["messageUuid"]
             if kind == "custom-title":
                 info["title"] = o.get("customTitle") or info["title"]
+                if info["title"] not in info["titles"]:
+                    info["titles"].append(info["title"])
             elif kind == "session-owner":
                 info["owner"] = o.get("accountUuid") or info["owner"]
             elif kind == "derived-from":
-                info["derived"] = list({x["id"] for x in o.get("sessions", []) if x.get("via") in ("branch", "fork")})
+                info["derived"] = list({x.get("id") for x in o.get("sessions") or [] if isinstance(x, dict)
+                                        and x.get("via") in ("branch", "fork") and x.get("id")})
+            elif kind == "continued-in":
+                info["continued"] = o.get("continuedInSessionId") or ""
+            elif kind == "worktree-state":
+                w = o.get("worktreeSession") or {}
+                cwds += [d for d in (w.get("worktreePath"), w.get("originalCwd")) if isinstance(d, str) and d]
             elif kind == "ai-title":
                 ai = o.get("aiTitle") or ai
             elif kind == "system" and o.get("subtype") == "away_summary":
@@ -105,17 +117,30 @@ def read(path):
     info["title"] = clean(info["title"] or ai or (info["prompts"] or [""])[0][:60])
     # claude --resume looks in the project of the folder it starts in.
     project = os.path.basename(os.path.dirname(path))
-    fits = [c for c in cwds if re.sub(r"[^A-Za-z0-9]", "-", c) == project]
+    fits = [c for c in cwds if re.sub(r"[^A-Za-z0-9]", "-", c) == project and os.path.isdir(c)] or \
+        [c for c in cwds if re.sub(r"[^A-Za-z0-9]", "-", c) == project]
     info["dir"] = (fits or cwds or [""])[-1]
     return info
 
 
 def holds(path, message):
     with open(path, errors="replace") as h:
-        return any(f'"{message}"' in line and json.loads(line).get("uuid") == message for line in h)
+        for line in h:
+            if f'"{message}"' in line:
+                try:
+                    o = json.loads(line)
+                except ValueError:  # cut off by a crash
+                    continue
+                if isinstance(o, dict) and o.get("uuid") == message:
+                    return True
+    return False
 
 
-def sessions(with_empty=False):
+FOLDED = {}  # a listed chat -> the hidden ones it continues, which go with it when it is deleted
+CONTINUED = set()  # chats that went on in another one
+
+
+def sessions(with_empty=False, write=True):
     try:
         with open(CACHE) as h:
             old = json.load(h)
@@ -130,11 +155,14 @@ def sessions(with_empty=False):
             items[p] = old[p] if p in old and old[p]["stamp"] == stamp else {**read(p), "stamp": stamp}
         except OSError:
             continue
-    tmp = f"{CACHE}.{os.getpid()}"
-    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
-    with open(os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "w") as h:
-        json.dump({"version": VERSION, "items": items}, h, ensure_ascii=False)
-    os.replace(tmp, CACHE)
+        except Exception:  # a line of a shape Claude Code did not write before: skip this chat, not the whole list
+            continue
+    if write:  # not from a preview: fzf stops those halfway, which would leave the temporary file behind
+        tmp = f"{CACHE}.{os.getpid()}"
+        os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+        with open(os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "w") as h:
+            json.dump({"version": VERSION, "items": items}, h)
+        os.replace(tmp, CACHE)
     found = [(p, i) for p, i in items.items() if i["prompts"] and i["last"]]
     # Continuing in the other account makes a copy. While the older chat still ends where it was copied, show only
     # the copy. A fork in the same account was made on purpose, so both stay. Comparing what was typed is not
@@ -143,23 +171,40 @@ def sessions(with_empty=False):
     path_of = {os.path.basename(p)[:-6]: p for p, i in found}
     newer = {a: sid for sid, i in by_id.items() for a, end in i["copied"].items()
              if a in by_id and a != sid and by_id[a]["end"] == end and account(by_id[a])[0] != account(i)[0]}
-    # Claude Code can also go on with a chat under a new id in the same account. That is the same chat if it has the
-    # same name and holds all of the old one; a fork made on purpose has another name.
+    # Claude Code can also go on with a chat under a new id in the same account. That is the same chat if Claude Code
+    # says so, or if it had the same name and holds all of the old one; a fork made on purpose has another name.
     for sid, i in by_id.items():
-        for a in i["derived"]:
-            if a in by_id and a not in newer and (by_id[a]["last"], a) < (i["last"], sid) and \
-                    re.sub(LABEL, "", by_id[a]["title"]) == re.sub(LABEL, "", i["title"]) and \
-                    account(by_id[a])[0] == account(i)[0] and holds(path_of[sid], by_id[a]["end"]):
+        for a in set(i["derived"]) | {x for x, j in by_id.items() if j["continued"] == sid}:
+            old = by_id.get(a)
+            if old and a != sid and a not in newer and newer.get(sid) != a and account(old)[0] == account(i)[0] and \
+                    (old["continued"] == sid or re.sub("^" + LABEL, "", old["title"]) in {re.sub("^" + LABEL, "", t) for t in i["titles"]}) \
+                    and holds(path_of[sid], old["end"]):
                 newer[a] = sid
+    FOLDED.clear()
+    CONTINUED.clear()
+    CONTINUED.update(newer)
     for a in newer:  # the search still finds what was typed in the hidden ones
-        sid = newer[a]
-        while sid in newer:
+        sid, seen = newer[a], {a}
+        while sid in newer and sid not in seen:
+            seen.add(sid)
             sid = newer[sid]
         by_id[sid].setdefault("older", []).extend(by_id[a]["prompts"])
+        FOLDED.setdefault(sid, []).append(path_of[a])
     found = [(p, i) for p, i in found if os.path.basename(p)[:-6] not in newer]
+    shown = {os.path.basename(p)[:-6] for p, i in found}
     found.sort(key=lambda x: x[1]["last"], reverse=True)
+    # A copy nobody wrote in (after /compact, it holds only the summary) adds nothing to the chat it was made from.
+    known = {os.path.basename(p)[:-6] for p in items}
+    for p, i in items.items():
+        source = next((a for a in i["copied"] if a in known and a != os.path.basename(p)[:-6]), None)
+        if source and not (i["prompts"] and i["last"]):
+            while source in newer:
+                source = newer[source]
+            if source in shown:
+                FOLDED.setdefault(source, []).append(p)
+    folded = {p for ps in FOLDED.values() for p in ps}
     if with_empty:  # last, only there to be deleted
-        empty = [(p, i) for p, i in items.items() if not (i["prompts"] and i["last"])]
+        empty = [(p, i) for p, i in items.items() if not (i["prompts"] and i["last"]) and p not in folded]
         for p, i in empty:
             i["last"] = datetime.datetime.fromtimestamp(i["stamp"][0] / 1e9, datetime.timezone.utc).isoformat()
         found += sorted(empty, key=lambda x: x[1]["last"], reverse=True)
@@ -174,7 +219,7 @@ def when(info):
 
 
 def owners():
-    """Account id -> command. The owner opens a chat directly; the other one is asked to copy it."""
+    """Account UUID -> account label (claude or claude1)."""
     out = {}
     for label, f in (("claude", "~/.claude.json"), ("claude1", "~/.claude1/.claude.json")):
         try:
@@ -193,22 +238,27 @@ def names():
     out = {"claude": "claude", "claude1": "claude1"}
     try:
         with open(ROOT + "/account-names.json") as h:
-            out.update({k: str(v) for k, v in json.load(h).items() if k in out})
+            saved = json.load(h)
+        out.update({k: v for k, v in saved.items() if k in out and isinstance(v, str) and v})
+        out["old"] = [v for v in saved.get("old") or [] if isinstance(v, str)]
     except (OSError, ValueError, AttributeError):
         pass
     return out
 
 
 NAMES = names()
-LABELS = {**{v: k for k, v in NAMES.items()}, "claude": "claude", "claude1": "claude1"}  # also in older titles
+OLD_NAMES = NAMES.pop("old", [])
+# Also the names of older titles: an old name of an account belongs to no account now.
+# The names given now come last, so that they win over the defaults (--names claude1 claude swaps the two).
+LABELS = {**{v: None for v in OLD_NAMES}, "claude": "claude", "claude1": "claude1", **{v: k for k, v in NAMES.items()}}
 LABEL = r"\[(" + "|".join(map(re.escape, LABELS)) + r")\] "
 
 
 def account(info):
     """The account a chat belongs to, and its title without the label."""
     m = re.match(LABEL, info["title"])
-    title = re.sub(r"( \(Branch\))+$", "", info["title"][m.end():] if m else info["title"])
-    return OWNERS.get(info["owner"]) or (LABELS[m[1]] if m else "claude"), title
+    title = re.sub(r"( \(Branch( \d+)?\))+$", "", info["title"][m.end():] if m else info["title"])
+    return OWNERS.get(info["owner"]) or (m and LABELS[m[1]]) or "claude", title
 
 
 def folder(info):
@@ -218,7 +268,7 @@ def folder(info):
 
 
 def preview(sid):
-    for p, i in sessions(with_empty=True):
+    for p, i in sessions(with_empty=True, write=False):
         if os.path.basename(p)[:-6] != sid:
             continue
         if not i["prompts"]:
@@ -269,12 +319,21 @@ def messages(sid, until=""):
     return (copied if older is None else older) + own  # the original may have been deleted
 
 
+def wait_for(argv, **kw):
+    """Run a program that has the terminal. Ctrl+C is for it: here it would end cwork with a traceback."""
+    before = signal.signal(signal.SIGINT, lambda *_: None)
+    try:
+        return subprocess.run(argv, **kw)
+    finally:
+        signal.signal(signal.SIGINT, before)
+
+
 def show(sid):
     out = []
     for at, who, text in messages(sid) or []:
         t = datetime.datetime.fromisoformat(at.replace("Z", "+00:00")).astimezone().strftime("%b %d %H:%M") if at else ""
         out.append(f"{YELLOW if who == 'You' else BLUE}{BOLD}{who}{END} {DIM}{t}{END}\n{text}\n")
-    subprocess.run(["less", "-R", "+G", "-P", "Up/PgUp = older   g = start   / = search   q = back"],
+    wait_for(["less", "-R", "+G", "-P", "Up/PgUp = older   g = start   / = search   q = back"],
                    input="\n".join(out) or "Nothing was typed in this chat.", text=True)
 
 
@@ -334,7 +393,10 @@ def pick(query, keys, current=""):
         return None
     ids = [l.split("\t")[0] for l in out[1:]]
     if out[0] == "delete":
-        subprocess.run([os.path.expanduser("~/.local/bin/cdel"), "--ids"] + ids)
+        # With them, the older parts the list folded into them; else those would come back one by one.
+        # Not for a chat that is open: cdel skips that one, and its older parts must stay with it.
+        ids += [os.path.basename(p)[:-6] for i in ids if not choice[i]["open"] for p in FOLDED.get(i, [])]
+        wait_for([CDEL, "--ids"] + ids)
         return pick(query, keys, current)  # back to the list, without them
     if out[0] == "rename":
         rename(ids[0])
@@ -347,7 +409,9 @@ def pick(query, keys, current=""):
 
 
 def rename(sid):
-    path, info = next((p, i) for p, i in sessions(with_empty=True) if os.path.basename(p)[:-6] == sid)
+    path, info = next(((p, i) for p, i in sessions(with_empty=True) if os.path.basename(p)[:-6] == sid), (None, None))
+    if not path:
+        return ask("This chat is not in the list any more: it went on in another chat, or was deleted. Press Enter. ")
     acc, old = account(info)
     readline.set_startup_hook(lambda: readline.insert_text(old))
     try:
@@ -360,8 +424,7 @@ def rename(sid):
     if not new or new == old:
         return None
     if sid in live_sessions():  # its window would write the old name back
-        input("This chat is open. Use /rename inside it instead. Press Enter. ")
-        return None
+        return ask("This chat is open. Use /rename inside it instead. Press Enter. ")
     name = f"[{NAMES[acc]}] {new}"
     st = os.stat(path)
     with open(path, "rb+") as h:
@@ -383,6 +446,13 @@ def rename(sid):
             json.dump(o, h, ensure_ascii=False, separators=(",", ":"))
 
 
+def ask(question):
+    try:
+        input(question)
+    except (EOFError, KeyboardInterrupt):
+        print()
+
+
 def name_for(sid):
     """The name a copy for the other account should have, or ''. Claude Code names it after the first message."""
     def find(i):
@@ -390,7 +460,9 @@ def name_for(sid):
 
     path = find(sid)
     info = read(path) if path else None
-    if not info or not re.search(r" \(Branch( \d+)?\)$", info["title"]):
+    if not info or not info["titles"]:
+        return "?"  # not written yet: ask again
+    if not re.search(r" \(Branch( \d+)?\)$", info["title"]):
         return ""  # it has a name of its own by now
     source = find(list(info["copied"])[-1]) if info["copied"] else None
     first = read(source) if source else None
@@ -404,28 +476,32 @@ def other(acc):
     return "claude" if acc == "claude1" else "claude1"
 
 
-def problem(chosen, current="", account_now=""):
+def problem(chosen, current="", now=""):
     """Why this chat cannot be opened now, or ''."""
     name = f"\"{chosen['title']}\""
     if not os.path.isdir(chosen["dir"]):
         return f"Its folder is gone: {chosen['dir']}. Recreate it, then try again."
     if chosen.get("fork"):  # a new chat, so it does not matter where the first one is open
         return ""
-    if chosen["id"] == current and chosen["account"] == account_now:
+    if chosen["id"] == current and chosen["account"] == now:
         return f"You are already in {name}."
+    if chosen["id"] == current and not chosen.get("switch"):
+        # /cwork also opens while Claude is working, and this chat would go on writing next to its copy.
+        return f"To continue {name} in the other account, use /cswitch when Claude is done."
     if chosen["open"] and chosen["id"] != current:
         return f"{name} is already open in another window."
     return ""
 
 
 def command(chosen):
-    drop = ("CLAUDE_CONFIG_DIR", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")
+    # What makes Claude Code think it was started by the session this runs in.
+    drop = {"CLAUDE_CONFIG_DIR", *"CLAUDECODE CLAUDE_PID CLAUDE_EFFORT CLAUDE_CODE_CHILD_NOTES_DIR CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_EXECPATH CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_CODE_PERSONS_COREDUMP_FILTER CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_SESSION_ID CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS".split()}
     env = {k: v for k, v in os.environ.items() if k not in drop}
     if chosen["account"] == "claude1":
         env["CLAUDE_CONFIG_DIR"] = ROOT + "1"
     argv = ["claude", "--resume", chosen["id"]]
     if chosen.get("fork"):
-        argv += ["--fork-session", "--name", f"[{NAMES[chosen['account']]}] {chosen['name'][:80]} ⑂"]
+        argv += ["--fork-session", "--name", f"[{NAMES[chosen['account']]}] {chosen['name'].removesuffix(' ⑂')[:80]} ⑂"]
     return argv, env
 
 
@@ -439,19 +515,27 @@ def inside_claude(args):
     now = account_now()
 
     def answer(text, leave=False):
-        with open(PICK, "w") as h:
+        with open(os.open(PICK.format(current), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "w") as h:
             json.dump({"text": text, "leave": leave}, h)
 
     answer("Nothing chosen.")
+    if not shutil.which("fzf") and rest[:1] != ["--switch"]:
+        return answer("cwork needs fzf: https://github.com/junegunn/fzf")
     if rest[:1] == ["--switch"]:
         # The other account continues a copy, so the chat waiting here is never written by two at once.
-        chosen = next(({"id": current, "dir": i["dir"], "account": other(now), "title": account(i)[1], "open": True}
-                       for p, i in sessions() if os.path.basename(p)[:-6] == current), None)
-        if not chosen:
+        path = next(iter(glob.glob(f"{ROOT}/projects/*/{glob.escape(current)}.jsonl")), None)
+        info = read(path) if path else None
+        if not info or not info["end"]:
             return answer("This chat has no messages yet, so there is nothing to switch.")
+        chosen = {"id": current, "dir": info["dir"], "account": other(now), "title": account(info)[1], "open": True,
+                  "switch": True}
     elif rest == ["--restore"]:
-        main(rest)
-        return answer("Closed the trash.")
+        wait_for([CDEL, "--restore"])
+        try:
+            with open(os.path.expanduser("~/.cache/cdel-last")) as h:
+                return answer(h.read().strip() or "Nothing restored.")
+        except OSError:
+            return answer("Nothing restored.")
     else:
         here = f"You are in: {BOLD}{BLUE}● {NAMES[now]}{END}\n"
         chosen = pick(" ".join(rest), here + KEYS, current)
@@ -462,11 +546,12 @@ def inside_claude(args):
         return answer(why)
     argv, env = command(chosen)
     print("\033[2J\033[H", end="", flush=True)
-    subprocess.run(argv, cwd=chosen["dir"], env=env)
-    # Written only now: a /cwork inside the chosen chat uses the same file.
+    done = wait_for(argv, cwd=chosen["dir"], env=env)
     back = f"Back from \"{chosen['title']}\" ({NAMES[chosen['account']]})."
-    listed = {os.path.basename(p)[:-6] for p, i in sessions(with_empty=True)}
-    if current in listed or not glob.glob(f"{ROOT}/projects/*/{glob.escape(current)}.jsonl"):
+    if done.returncode:
+        back = f"Claude Code stopped with an error ({done.returncode}) for \"{chosen['title']}\"."
+    sessions()
+    if current not in CONTINUED:
         return answer(back)
     return answer(f"{back} It continues this chat, so this older copy closes.", leave=True)
 
@@ -485,20 +570,26 @@ def main(args):
         return print(name_for(args[1]))
     if args[:1] == ["--show"]:
         return show(args[1])
-    if args[:1] == ["--picked"]:
-        with open(PICK) as h:
-            return print(h.read())
+    if args[:1] == ["--picked"]:  # read once: an old answer must never be taken for a new one
+        try:
+            with open(PICK.format(args[1])) as h:
+                text = h.read()
+            os.remove(PICK.format(args[1]))
+        except (OSError, IndexError):
+            text = json.dumps({"text": "Nothing chosen.", "leave": False})
+        return print(text)
+    if args[:1] == ["--inside"]:
+        return inside_claude(args[1:])
     if not shutil.which("fzf"):
         sys.exit("cwork needs fzf: https://github.com/junegunn/fzf")
     if args == ["--restore"]:
-        return subprocess.run([os.path.expanduser("~/.local/bin/cdel"), "--restore"])
-    if args[:1] == ["--inside"]:
-        return inside_claude(args[1:])
+        return subprocess.run([CDEL, "--restore"])
     chosen = pick(" ".join(args), KEYS)
     if not chosen:
         return None
-    if problem(chosen):
-        sys.exit(problem(chosen))
+    why = problem(chosen)
+    if why:
+        sys.exit(why)
     argv, env = command(chosen)
     os.chdir(chosen["dir"])
     os.execvpe(argv[0], argv, env)

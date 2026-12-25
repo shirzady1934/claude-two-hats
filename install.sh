@@ -20,6 +20,8 @@ missing=()
 for tool in claude fzf jq python3 less flock setsid; do
   command -v "$tool" >/dev/null || missing+=("$tool")
 done
+# cwork and cdel run this one, whatever python3 comes first on the PATH.
+/usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null || missing+=("/usr/bin/python3 (3.9 or newer)")
 if ((${#missing[@]})); then
   echo "Install these first: ${missing[*]}" >&2
   exit 1
@@ -44,9 +46,15 @@ share() {
   mkdir -p "$to" "$second"
   [[ "$(readlink -f "$from" 2>/dev/null)" == "$(readlink -f "$to")" ]] && return
   if [[ -e "$from" ]]; then
-    cp -an "$from/." "$to/" || true # a chat that is in both keeps the one in ~/.claude; some versions call that an error
+    cp -an "$from/." "$to/" || true # some versions call a file that is already there an error
+    # A chat that is in both keeps the longer copy: chats only grow.
     (cd "$from" && find . -type f -print0) | while IFS= read -r -d '' f; do
-      [[ -e "$to/$f" ]] || { echo "could not copy $from/$f, stopped before changing anything" >&2; exit 1; }
+      if [[ -f "$to/$f" ]] && (($(stat -c %s "$from/$f") > $(stat -c %s "$to/$f"))); then
+        cp -a "$from/$f" "$to/$f" && echo "kept the longer copy of $f from $from"
+      fi
+    done
+    (cd "$from" && find . -type f -print0) | while IFS= read -r -d '' f; do
+      [[ -e "$to/$f" ]] || { echo "could not copy $from/$f, stopped; $to may already hold part of it, $from is unchanged" >&2; exit 1; }
     done
     mv "$from" "$from.before-merge-$stamp"
     echo "merged $from into $to (the original is in $from.before-merge-$stamp)"
@@ -78,7 +86,10 @@ link "$repo/statusline/statusline.sh" "$main/statusline/statusline.sh"
 link "$repo/statusline/refresh-usage.sh" "$main/statusline/refresh-usage.sh"
 
 if (($#)); then
-  jq -n --arg first "$2" --arg second "$3" '{claude: $first, claude1: $second}' >"$main/account-names.json"
+  # The old names stay known, to take them off the chats' titles.
+  old=$(jq -c '[.claude, .claude1] + (.old // []) | map(strings)' "$main/account-names.json" 2>/dev/null) || old=""
+  jq -n --arg first "$2" --arg second "$3" --argjson old "${old:-[]}" \
+    '{claude: $first, claude1: $second, old: ($old - [$first, $second] | unique)}' >"$main/account-names.json"
   echo "the accounts are called $2 and $3"
 fi
 
@@ -100,7 +111,7 @@ for label, folder in (("claude", "~/.claude"), ("claude1", "~/.claude1")):
             entries.append({"matcher": matcher, **entry} if matcher else entry)
     line = {"type": "command", "command": os.path.expanduser("~/.claude/statusline/statusline.sh ") + label,
             "refreshInterval": 60}
-    if new.setdefault("statusLine", line)["command"] != line["command"]:
+    if new.setdefault("statusLine", line).get("command") != line["command"]:
         print(f"kept your own status line in {path}; for this one, set statusLine.command to: {line['command']}")
     new.setdefault("cleanupPeriodDays", 3650)  # otherwise Claude Code deletes chats after 30 days
     if new != old:

@@ -16,7 +16,7 @@ input=$(cat)
 declare -A names=([claude]=claude [claude1]=claude1)
 while IFS=$'\t' read -r key value; do # written by install.sh --names
   [[ -n "$key" ]] && names[$key]=$value
-done < <(jq -r 'to_entries[] | [.key, .value] | @tsv' "$HOME/.claude/account-names.json" 2>/dev/null)
+done < <(jq -r 'to_entries[] | select(.value | type == "string") | [.key, .value] | @tsv' "$HOME/.claude/account-names.json" 2>/dev/null)
 
 reset=$'\e[0m' bold=$'\e[1m'
 dim=$'\e[38;2;147;154;183m' faint=$'\e[38;2;91;96;120m'
@@ -66,11 +66,19 @@ if [[ -z $(find "$cache/last-try" -mmin -5 2>/dev/null) ]]; then
   setsid -f "$dir/refresh-usage.sh" >/dev/null 2>&1 </dev/null
 fi
 
-# reset_epoch <"Dec 15, 2am (Europe/Paris)" without the zone> <zone>
+# at_time <date text> <zone, or empty for local time>: seconds since 1970. TZ="" would mean UTC.
+at_time() {
+  if [[ -n "$2" ]]; then TZ="$2" LC_ALL=C date -d "$1" +%s 2>/dev/null; else LC_ALL=C date -d "$1" +%s 2>/dev/null; fi
+}
+
+# reset_epoch <"Dec 15, 2am" or "Jan 1, 2027, 7:30am", without the zone> <zone>
 reset_epoch() {
-  local at
-  at=$(TZ="$2" LC_ALL=C date -d "${1/,/}" +%s 2>/dev/null) || return
-  ((at < now - 86400 * 300)) && at=$(TZ="$2" LC_ALL=C date -d "${1/,/} + 1 year" +%s) # Dec 31 to Jan 1
+  local at when="${1//,/}"
+  at=$(at_time "$when" "$2") || return
+  # Without a year, Dec 31 reads Jan 1 as this year's.
+  [[ ! "$when" =~ [0-9]{4} ]] && ((at < now - 86400 * 300)) && at=$(at_time "$when + 1 year" "$2")
+  # A time alone ("1am") is the next one: at 23:00 that is tomorrow.
+  [[ ! "$when" =~ [A-Za-z]{3}\ [0-9] ]] && ((at <= now)) && at=$(at_time "$when tomorrow" "$2")
   printf '%s' "$at"
 }
 
@@ -81,7 +89,11 @@ countdown() {
 }
 
 now=$(date +%s)
-zone=$(sed -nE 's/^Current.*\(([A-Za-z_\/+-]+)\)$/\1/p' "$cache/$me" 2>/dev/null | head -n 1)
+
+# zone_of <cache file>: the time zone its reset times are in
+zone_of() {
+  sed -nE 's/^Current.*\(([A-Za-z_\/+-]+)\)$/\1/p' "$1" 2>/dev/null | head -n 1
+}
 
 # field <file> <line prefix>: "<percent left>|<reset date, time>"
 field() {
@@ -98,7 +110,7 @@ put_box() {
 }
 
 build() {
-  local label s s_reset s_at w w_reset name color reset size="$tokens"
+  local label s s_reset s_at w w_reset w_at zone name color reset size="$tokens"
   ((with_size)) || size="${tokens%%/*}"
   # Inside a box, "reset" must go back to the background of that box.
   reset=$'\e[0;48;2;'"${box}m"
@@ -106,8 +118,14 @@ build() {
   for label in claude claude1; do
     IFS='|' read -r s s_reset < <(field "$cache/$label" "Current session")
     IFS='|' read -r w w_reset < <(field "$cache/$label" "Current week (all models)")
-    s_at=""
+    # Its numbers are asked for every 5 minutes. Much older ones mean that the account cannot be asked
+    # (logged out, say), so they are not shown as if they were current.
+    [[ -n $(find "$cache/$label" -mmin +30 2>/dev/null) ]] && s="" w="" s_reset="" w_reset=""
+    zone=$(zone_of "$cache/$label")
+    s_at="" w_at=""
     [[ -n "$s_reset" ]] && s_at=$(reset_epoch "$s_reset" "$zone")
+    [[ -n "$w_reset" ]] && w_at=$(reset_epoch "$w_reset" "$zone")
+    [[ -n "$w_at" ]] && ((w_at <= now)) && w=100 # the week is over, so it is full again
     color=$box
     [[ "$label" == "$me" ]] && color=$box_me
     reset=$'\e[0;48;2;'"${color}m"
